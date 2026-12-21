@@ -1,0 +1,13 @@
+apiVersion: 1
+
+# Os traces ficam na UI do próprio Jaeger (http://localhost:16686, link no dashboard).
+# O datasource Jaeger do Grafana usa a API HTTP antiga, que o Jaeger 2.x removeu em favor da api/v3.
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s

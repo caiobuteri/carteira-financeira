@@ -1,0 +1,47 @@
+# Regras de alerta (visíveis em http://localhost:9090/alerts). Num ambiente real
+# seriam roteadas pelo Alertmanager para o canal de plantão.
+groups:
+  - name: carteira
+    rules:
+      - alert: OutboxPublicacaoAtrasada
+        expr: max(carteira_outbox_oldest_pending_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Eventos do outbox sem publicar há mais de 1 minuto
+          description: Broker fora ou worker parado. As operações continuam (outbox), mas notificações e integrações atrasam.
+
+      - alert: MensagensNaDLQ
+        expr: sum(rabbitmq_detailed_queue_messages{queue=~".*\\.dlq"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Há mensagens na dead letter queue
+          description: Algum evento falhou além do limite de entregas ou estava malformado. Investigar e reprocessar.
+
+      - alert: TaxaDeErros5xxAlta
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{status_code=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_server_request_duration_seconds_count[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Mais de 5% das requisições da API terminando em erro 5xx
+
+      - alert: ReusoDeRefreshToken
+        expr: increase(carteira_api_errors_total{code="refresh-token-reused"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Reuso de refresh token detectado (possível roubo de sessão)
+          description: A família de tokens foi revogada automaticamente. Vale olhar os logs (event=refresh_token_reuse).
+
+      - alert: PossivelForcaBrutaNoLogin
+        expr: sum(increase(carteira_api_errors_total{code="invalid-credentials"}[5m])) > 50
+        labels:
+          severity: warning
+        annotations:
+          summary: Muitas tentativas de login com senha errada nos últimos 5 minutos

@@ -1,0 +1,196 @@
+name: carteira
+
+# Stack completo: docker compose up -d --build
+#
+#   Frontend ............ http://localhost:8080
+#   API + Swagger ....... http://localhost:3000/docs
+#   Grafana ............. http://localhost:3001   (admin / GRAFANA_ADMIN_PASSWORD do .env)
+#   Prometheus .......... http://localhost:9090
+#   Jaeger (traces) ..... http://localhost:16686
+#   RabbitMQ (painel) ... http://localhost:15672  (RABBITMQ_USER / RABBITMQ_PASSWORD do .env)
+#
+# Portas publicadas só em 127.0.0.1: nada fica exposto para a rede local.
+# Os segredos vêm do .env (cp .env.example .env); sem eles o compose para com uma mensagem clara.
+
+# Configuração compartilhada pela API e pelo worker (mesma imagem, processos diferentes).
+x-app-env: &app-env
+  NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  LOG_PRETTY: "false"
+  DATABASE_URL: postgresql://${POSTGRES_USER:-carteira}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-carteira}?schema=public
+  DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?defina JWT_ACCESS_SECRET no .env}
+  JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+  REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-7}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  CPF_ENCRYPTION_KEY: ${CPF_ENCRYPTION_KEY:?defina CPF_ENCRYPTION_KEY no .env}
+  CPF_HMAC_KEY: ${CPF_HMAC_KEY:?defina CPF_HMAC_KEY no .env}
+  SIGNUP_BONUS_CENTS: ${SIGNUP_BONUS_CENTS:-10000}
+  DEPOSIT_MAX_CENTS: ${DEPOSIT_MAX_CENTS:-1000000}
+  TRANSFER_MAX_CENTS: ${TRANSFER_MAX_CENTS:-5000000}
+  REVERSAL_WINDOW_DAYS: ${REVERSAL_WINDOW_DAYS:-7}
+  IDEMPOTENCY_KEY_TTL_HOURS: ${IDEMPOTENCY_KEY_TTL_HOURS:-24}
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-carteira}:${RABBITMQ_PASSWORD}@rabbitmq:5672
+  METRICS_PORT: 9464
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+# API e worker: mesma imagem (o build roda uma vez; o segundo serviço usa o cache).
+x-app-image: &app-image
+  build:
+    context: ./apps/api
+    target: runtime
+  image: carteira-api:local
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-carteira}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env (cp .env.example .env)}
+      POSTGRES_DB: ${POSTGRES_DB:-carteira}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # A partir do Postgres 18 a imagem guarda os dados em /var/lib/postgresql/<versão>/docker.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.4-management-alpine
+    # Nome de nó fixo: o RabbitMQ guarda os dados por nome de nó; sem isso, recriar o container "perde" as filas.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-carteira}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?defina RABBITMQ_PASSWORD no .env (cp .env.example .env)}
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  # Job one-off: aplica as migrations e termina. API e worker só sobem depois que ele conclui com sucesso.
+  migrate:
+    build:
+      context: ./apps/api
+      target: migrate
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-carteira}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-carteira}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app-image
+    environment:
+      <<: *app-env
+      SERVICE_NAME: carteira-api
+      PORT: 3000
+      # Atrás do nginx do frontend: confia em um salto de proxy para obter o IP real (rate limit).
+      TRUST_PROXY: "1"
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Relay do outbox, consumidores do RabbitMQ e limpeza periódica. A API não depende dele:
+  # com o worker (ou o broker) fora, as operações seguem e os eventos esperam no outbox.
+  worker:
+    <<: *app-image
+    command: ["node", "--import", "./dist/observability/tracing/instrumentation.js", "dist/worker.js"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: carteira-worker
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      # O worker não tem HTTP de negócio: as probes ficam no servidor de métricas.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9464/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Frontend: nginx sem root servindo o build do React e fazendo proxy de /api para a API
+  # (mesma origem: o cookie de refresh funciona sem CORS).
+  web:
+    build:
+      context: ./apps/web
+    image: carteira-web:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  # ---------- Observabilidade ----------
+
+  # Jaeger v2 (baseado no OpenTelemetry Collector): recebe OTLP na 4318 e guarda os traces em memória.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?defina GRAFANA_ADMIN_PASSWORD no .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/carteira-overview.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+  prometheus-data:
+  grafana-data:
