@@ -1,0 +1,203 @@
+###############################################################################
+# Roteiro da API para o VS Code (extensão REST Client, humao.rest-client).
+#
+# Rode de cima para baixo: cada bloco usa a resposta dos anteriores.
+# - O cookie de refresh (httpOnly) é guardado e reenviado pela extensão.
+# - {{$guid}} gera uma Idempotency-Key nova a cada envio.
+# - Usuários de DEMONSTRAÇÃO, só para ambiente local. Na segunda execução os
+#   cadastros respondem 409 (já existem): siga direto para o login.
+#
+# A documentação completa (OpenAPI) fica em http://localhost:3000/docs
+###############################################################################
+
+@host = http://localhost:3000
+@api = {{host}}/api/v1
+@senha = senha-de-demonstracao
+
+### Saúde: liveness (processo de pé) e readiness (banco acessível)
+GET {{host}}/health/ready
+
+
+###############################################################################
+# 1. Cadastro e autenticação
+###############################################################################
+
+### Cadastro da Alice (ganha o bônus de boas-vindas)
+POST {{api}}/users
+Content-Type: application/json
+
+{
+  "name": "Alice Souza",
+  "email": "alice.demo@example.com",
+  "cpf": "741.258.369-73",
+  "password": "{{senha}}"
+}
+
+### Cadastro do Bob (CPF sem pontuação também é aceito)
+POST {{api}}/users
+Content-Type: application/json
+
+{
+  "name": "Bob Lima",
+  "email": "bob.demo@example.com",
+  "cpf": "85236947146",
+  "password": "{{senha}}"
+}
+
+### Login da Alice: access token no corpo, refresh token no cookie httpOnly
+# @name login
+POST {{api}}/auth/login
+Content-Type: application/json
+
+{
+  "email": "alice.demo@example.com",
+  "password": "{{senha}}"
+}
+
+###
+@token = {{login.response.body.$.accessToken}}
+
+### Perfil (o CPF volta mascarado)
+GET {{api}}/users/me
+Authorization: Bearer {{token}}
+
+
+###############################################################################
+# 2. Dinheiro: depósito, transferência, extrato
+###############################################################################
+
+### Saldo
+GET {{api}}/wallet
+Authorization: Bearer {{token}}
+
+### Depósito simulado (Idempotency-Key obrigatória)
+POST {{api}}/deposits
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{ "amountCents": 50000 }
+
+### Idempotência: envie este bloco DUAS vezes. A segunda resposta é a mesma da
+### primeira, com o cabeçalho Idempotent-Replayed: true, e o dinheiro não entra de novo.
+POST {{api}}/deposits
+Authorization: Bearer {{token}}
+Idempotency-Key: demo-deposito-replay-0001
+Content-Type: application/json
+
+{ "amountCents": 1000 }
+
+### Mesma chave com outro corpo: 422 idempotency-key-reused
+POST {{api}}/deposits
+Authorization: Bearer {{token}}
+Idempotency-Key: demo-deposito-replay-0001
+Content-Type: application/json
+
+{ "amountCents": 2000 }
+
+### Transferência para o Bob, pelo e-mail (o remetente sai do token, nunca do corpo)
+# @name transfer
+POST {{api}}/transfers
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "recipient": "bob.demo@example.com",
+  "amountCents": 2550,
+  "description": "Pizza"
+}
+
+###
+@transferId = {{transfer.response.body.$.transaction.id}}
+
+### Transferência pelo CPF, como uma chave Pix
+POST {{api}}/transfers
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "recipient": "852.369.471-46",
+  "amountCents": 1000
+}
+
+### Saldo insuficiente: 422 insufficient-funds, e nada muda
+POST {{api}}/transfers
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "recipient": "bob.demo@example.com",
+  "amountCents": 4000000
+}
+
+### Campo extra no corpo (ex.: tentar escolher o remetente): 400
+POST {{api}}/transfers
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "recipient": "bob.demo@example.com",
+  "amountCents": 100,
+  "senderId": "00000000-0000-0000-0000-000000000000"
+}
+
+### Extrato paginado por cursor (cada linha é um lançamento do ledger, com o saldo depois dele)
+GET {{api}}/wallet/statement?limit=10
+Authorization: Bearer {{token}}
+
+### Detalhe da transferência
+GET {{api}}/transactions/{{transferId}}
+Authorization: Bearer {{token}}
+
+
+###############################################################################
+# 3. Estorno
+###############################################################################
+
+### Estorno a pedido do remetente: 201, e a original passa a REVERSED
+POST {{api}}/transfers/{{transferId}}/reversal
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+
+### Segundo estorno da mesma transferência: 409 transaction-already-reversed
+POST {{api}}/transfers/{{transferId}}/reversal
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
+
+
+###############################################################################
+# 4. Notificações (geradas pelo worker a partir dos eventos do outbox)
+###############################################################################
+
+### Lista (as notificações chegam alguns instantes depois das operações)
+GET {{api}}/notifications?limit=20
+Authorization: Bearer {{token}}
+
+### Só as não lidas
+GET {{api}}/notifications?unread=true
+Authorization: Bearer {{token}}
+
+### Marcar todas como lidas
+POST {{api}}/notifications/read-all
+Authorization: Bearer {{token}}
+
+
+###############################################################################
+# 5. Sessão
+###############################################################################
+
+### Renova a sessão: usa o cookie e devolve um access token novo (o refresh token é rotacionado)
+POST {{api}}/auth/refresh
+
+### Logout: revoga o refresh token e apaga o cookie
+POST {{api}}/auth/logout
+
+### Depois do logout, a renovação falha: 401
+POST {{api}}/auth/refresh
+
+### Sem token: 401 em Problem Details (RFC 9457)
+GET {{api}}/wallet
