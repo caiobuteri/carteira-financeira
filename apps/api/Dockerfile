@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---------- Base ----------
-FROM node:24-slim AS base
+FROM node:25-slim AS base
 WORKDIR /app
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
     NPM_CONFIG_FUND=false \
