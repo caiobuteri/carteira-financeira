@@ -1,0 +1,3 @@
+# Build e dependências.
+dist/
+node_modules/
