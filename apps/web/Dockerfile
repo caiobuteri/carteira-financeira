@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---------- Build: typecheck + bundle do Vite ----------
-FROM node:24-slim AS build
+FROM node:25-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
