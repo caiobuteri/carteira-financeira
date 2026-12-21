@@ -1,0 +1,27 @@
+# Dependências e builds
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Cliente Prisma gerado (recriado por `prisma generate`)
+apps/api/src/generated/
+
+# Variáveis de ambiente: só o exemplo é versionado
+.env
+.env.*
+!.env.example
+
+# Logs e sistema
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Editores
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Material pessoal de estudo (não faz parte da entrega)
+PREPARACAO_ENTREVISTA.md
