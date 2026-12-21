@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Um push novo no mesmo branch cancela a execução anterior, que já ficou obsoleta.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Menor privilégio: o CI só lê o repositório.
+permissions:
+  contents: read
+
+# Actions fixadas pelo SHA do commit (a tag fica no comentário): uma tag pode ser
+# movida para código malicioso; o SHA, não. O Dependabot mantém os SHAs atualizados.
+
+jobs:
+  api:
+    name: API · qualidade e testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/api/package-lock.json
+
+      - run: npm ci
+
+      - name: Typecheck (gera o cliente Prisma antes)
+        run: npm run typecheck
+
+      - name: Lint (oxlint com regras type-aware)
+        run: npm run lint
+
+      - name: Formatação
+        run: npm run format:check
+
+      - name: Testes unitários
+        run: npm test
+
+      # O runner do GitHub já tem Docker: o Testcontainers sobe bancos e brokers reais e descartáveis.
+      - name: Testes de integração (PostgreSQL + RabbitMQ reais)
+        run: npm run test:integration
+
+      - name: Testes E2E (HTTP de ponta a ponta, PostgreSQL real)
+        run: npm run test:e2e
+
+  web:
+    name: Frontend · qualidade, testes e build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm test
+      - name: Build (typecheck + bundle)
+        run: npm run build
+
+  docker:
+    name: Imagens Docker e compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [api, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Valida o docker-compose.yml (com as variáveis de exemplo)
+        run: docker compose --env-file .env.example config --quiet
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Imagem da API (runtime)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/api
+          target: runtime
+          tags: carteira-api:ci
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      - name: Imagem das migrations
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/api
+          target: migrate
+          push: false
+          cache-from: type=gha,scope=api
+
+      - name: Imagem do frontend
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/web
+          tags: carteira-web:ci
+          push: false
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
