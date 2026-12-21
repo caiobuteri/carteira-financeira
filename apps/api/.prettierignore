@@ -1,0 +1,5 @@
+# Código gerado (prisma generate) e artefatos de build/teste.
+src/generated/
+dist/
+coverage/
+node_modules/

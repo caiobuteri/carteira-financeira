@@ -1,0 +1,11 @@
+node_modules
+dist
+coverage
+src/generated
+test
+.env
+.env.*
+*.log
+vitest.config*.ts
+Dockerfile
+.dockerignore
